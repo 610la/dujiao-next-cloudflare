@@ -6,6 +6,7 @@ import {
   isPaymentConfigSecretKey,
   mergePaymentConfigSecrets,
 } from "./paymentConfig";
+import { paymentProviderHttpError } from "./paymentProviderError";
 import {
   normalizeWholesalePrices,
   parseWholesalePrices,
@@ -6615,7 +6616,7 @@ async function postPaymentProvider(
     if (contentLength > 1024 * 1024) return { ok: false, error: "支付网关响应过大" };
     const text = await response.text();
     if (new TextEncoder().encode(text).byteLength > 1024 * 1024) return { ok: false, error: "支付网关响应过大" };
-    if (!response.ok) return { ok: false, error: `支付网关 HTTP ${response.status}` };
+    if (!response.ok) return { ok: false, error: paymentProviderHttpError(response.status, text) };
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -6654,7 +6655,7 @@ async function postPaymentProviderRaw(
     if (contentLength > 1024 * 1024) return { ok: false, error: "支付网关响应过大" };
     const text = await response.text();
     if (new TextEncoder().encode(text).byteLength > 1024 * 1024) return { ok: false, error: "支付网关响应过大" };
-    if (!response.ok) return { ok: false, error: `支付网关 HTTP ${response.status}` };
+    if (!response.ok) return { ok: false, error: paymentProviderHttpError(response.status, text) };
     try {
       const parsed = JSON.parse(text);
       return parsed && typeof parsed === "object" && !Array.isArray(parsed)

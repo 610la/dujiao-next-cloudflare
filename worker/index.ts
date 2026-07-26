@@ -1,6 +1,12 @@
 import projectConfig from "../config/project.json";
 import { sanitizeHtmlLite } from "./richText";
 import {
+  canReusePaymentConfigSecrets,
+  hasConfiguredPaymentSecret,
+  isPaymentConfigSecretKey,
+  mergePaymentConfigSecrets,
+} from "./paymentConfig";
+import {
   normalizeWholesalePrices,
   parseWholesalePrices,
   resolveWholesaleUnitPrice,
@@ -2490,7 +2496,7 @@ async function savePaymentChannel(env: Env, body: AnyRecord, id?: number): Promi
     const existing = await env.DB.prepare(
       "SELECT provider_type, channel_type, config_json FROM payment_channels WHERE id=?"
     ).bind(id).first<Pick<PaymentChannelRow, "provider_type" | "channel_type" | "config_json">>();
-    if (existing && existing.provider_type === providerType && existing.channel_type === channelType) {
+    if (existing && canReusePaymentConfigSecrets(existing.provider_type, existing.channel_type, providerType, channelType)) {
       configJson = mergePaymentConfigSecrets(jsonParse(existing.config_json, {}), submittedConfig);
     }
   }
@@ -21858,74 +21864,6 @@ function formatPaymentChannel(row: PaymentChannelRow): AnyRecord {
     created_at: row.created_at,
     updated_at: row.updated_at
   };
-}
-
-const PAYMENT_CONFIG_SECRET_KEYS = new Set([
-  "access_key_secret",
-  "access_token",
-  "api_key",
-  "api_secret",
-  "api_v3_key",
-  "auth_token",
-  "client_secret",
-  "key",
-  "md5_key",
-  "merchant_key",
-  "merchant_private_key",
-  "merchant_token",
-  "notify_secret",
-  "password",
-  "private_key",
-  "secret",
-  "secret_key",
-  "sign_key",
-  "webhook_secret"
-]);
-
-function isPaymentConfigSecretKey(key: string): boolean {
-  const normalized = key.trim().toLowerCase();
-  if (PAYMENT_CONFIG_SECRET_KEYS.has(normalized)) return true;
-  return normalized.includes("private_key")
-    || normalized.endsWith("_secret")
-    || normalized.endsWith("_password")
-    || normalized.endsWith("_credential");
-}
-
-function hasConfiguredPaymentSecret(value: unknown): boolean {
-  if (typeof value === "string") return value.trim().length > 0;
-  return value !== null && value !== undefined;
-}
-
-function isMaskedPaymentSecret(value: unknown): boolean {
-  if (typeof value !== "string") return false;
-  const normalized = value.trim().toLowerCase();
-  return /^(?:\*|\u2022){3,}$/.test(normalized)
-    || normalized === "[configured]"
-    || normalized === "[redacted]";
-}
-
-function mergePaymentConfigSecrets(existing: AnyRecord, submitted: AnyRecord): AnyRecord {
-  const merged: AnyRecord = { ...submitted };
-  for (const [key, oldValue] of Object.entries(existing)) {
-    if (isPaymentConfigSecretKey(key)) {
-      const newValue = submitted[key];
-      if ((!hasConfiguredPaymentSecret(newValue) || isMaskedPaymentSecret(newValue)) && hasConfiguredPaymentSecret(oldValue)) {
-        merged[key] = oldValue;
-      }
-      continue;
-    }
-    if (oldValue && typeof oldValue === "object" && !Array.isArray(oldValue)) {
-      const nextValue = submitted[key];
-      const nested = mergePaymentConfigSecrets(
-        oldValue as AnyRecord,
-        nextValue && typeof nextValue === "object" && !Array.isArray(nextValue) ? nextValue as AnyRecord : {}
-      );
-      if (Object.keys(nested).length > 0) {
-        merged[key] = nested;
-      }
-    }
-  }
-  return merged;
 }
 
 function redactPaymentConfig(config: AnyRecord): { value: AnyRecord; configuredSecrets: string[] } {

@@ -149,7 +149,7 @@ import '@fontsource/nunito-sans/latin-600-italic.css'
 import '@fontsource/nunito-sans/latin-700-italic.css'
 import '../styles/vault.css'
 
-const { t, locale } = useI18n()
+const { t } = useI18n()
 const appStore = useAppStore()
 const cartStore = useCartStore()
 const userAuthStore = useUserAuthStore()
@@ -201,7 +201,6 @@ const languages = [
 
 const changeLanguage = (code: string) => {
   appStore.setLocale(code)
-  locale.value = code
   langOpen.value = false
 }
 

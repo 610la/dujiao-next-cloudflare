@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "install:apps": "pnpm install",
-    "build:user": "pnpm --dir apps/user build",
-    "build:admin": "pnpm --dir apps/admin build",
+    "build:user": "pnpm --filter web build",
+    "build:admin": "pnpm --filter admin-web build",
     "build": "pnpm run build:user && pnpm run build:admin && node scripts/assemble-dist.mjs",
     "dev": "pnpm exec wrangler dev --local --port 8787",
     "typecheck": "pnpm exec tsc --noEmit",

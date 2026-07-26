@@ -1,6 +1,8 @@
 import { fileURLToPath, URL } from 'node:url'
+import { dirname, resolve } from 'node:path'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import VueI18nPlugin from '@intlify/unplugin-vue-i18n/vite'
 
 const cfAsyncModuleScriptPlugin = () => ({
   name: 'cfasync-module-script',
@@ -14,11 +16,21 @@ const cfAsyncModuleScriptPlugin = () => ({
 
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => ({
-  plugins: [vue(), cfAsyncModuleScriptPlugin()],
+  plugins: [
+    vue(),
+    VueI18nPlugin({
+      include: [resolve(dirname(fileURLToPath(import.meta.url)), 'src/i18n/locales/**')],
+      dropMessageCompiler: true,
+    }),
+    cfAsyncModuleScriptPlugin(),
+  ],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
+  },
+  define: {
+    __INTLIFY_JIT_COMPILATION__: true,
   },
   esbuild: mode === 'production' ? { drop: ['console', 'debugger'] } : {},
   build: {

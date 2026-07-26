@@ -4,7 +4,7 @@ import { configAPI } from '../api'
 import { applyCustomScripts } from '../utils/customScripts'
 import { getImageUrl } from '../utils/image'
 import { getLocalizedText } from '../utils/resellerSiteConfig'
-import { detectLocale } from '../i18n'
+import { detectLocale, setI18nLocale } from '../i18n'
 import { useHead } from '@unhead/vue'
 
 const PUBLIC_CONFIG_CACHE_TTL_MS = 5 * 60 * 1000
@@ -71,6 +71,7 @@ export const useAppStore = defineStore('app', () => {
     const setLocale = (newLocale: string) => {
         locale.value = newLocale
         localStorage.setItem('locale', newLocale)
+        void setI18nLocale(newLocale)
     }
 
     // 全局 head 默认值（标题/描述/keywords/favicon/html lang）。

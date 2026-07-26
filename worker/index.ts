@@ -1,5 +1,12 @@
 import projectConfig from "../config/project.json";
 import { sanitizeHtmlLite } from "./richText";
+import {
+  normalizeWholesalePrices,
+  parseWholesalePrices,
+  resolveWholesaleUnitPrice,
+  type NormalizedWholesalePriceTier,
+  type WholesalePriceTier,
+} from "./wholesale";
 
 interface Env {
   DB: D1Database;
@@ -2772,24 +2779,29 @@ async function apiAdminExportPayments(env: Env, url: URL): Promise<Response> {
      ORDER BY p.id DESC LIMIT 5000`
   ).bind(...params).all<PaymentRow>();
   const body = "\uFEFF" + [
-    ["id", "payment_no", "order_id", "order_no", "channel_id", "channel_name", "provider_type", "channel_type", "amount", "payable_amount", "fee_amount", "currency", "status", "paid_at", "created_at"].join(","),
-    ...(rows.results || []).map((row) => [
-      row.id,
-      csvEscape(row.payment_no),
-      row.order_id,
-      csvEscape(row.order_no || ""),
-      row.channel_id,
-      csvEscape(row.channel_name || ""),
-      csvEscape(row.provider_type),
-      csvEscape(row.channel_type),
-      money(Number(row.amount || 0)),
-      money(Number(row.payable_amount || 0)),
-      money(Number(row.fee_amount || 0)),
-      csvEscape(row.currency || "CNY"),
-      csvEscape(row.status),
-      csvEscape(row.paid_at || ""),
-      csvEscape(row.created_at || "")
-    ].join(","))
+    ["id", "payment_no", "order_id", "order_no", "channel_id", "channel_name", "provider_type", "channel_type", "display_channel_type", "amount", "payable_amount", "fee_amount", "currency", "status", "paid_at", "created_at"].join(","),
+    ...(rows.results || []).map((row) => {
+      const providerPayload = jsonObject(jsonParse(row.provider_payload_json || "{}", {}));
+      const displayChannelType = clean(providerPayload.display_channel_type, 80) || row.channel_type;
+      return [
+        row.id,
+        csvEscape(row.payment_no),
+        row.order_id,
+        csvEscape(row.order_no || ""),
+        row.channel_id,
+        csvEscape(row.channel_name || ""),
+        csvEscape(row.provider_type),
+        csvEscape(row.channel_type),
+        csvEscape(displayChannelType),
+        money(Number(row.amount || 0)),
+        money(Number(row.payable_amount || 0)),
+        money(Number(row.fee_amount || 0)),
+        csvEscape(row.currency || "CNY"),
+        csvEscape(row.status),
+        csvEscape(row.paid_at || ""),
+        csvEscape(row.created_at || "")
+      ].join(",");
+    })
   ].join("\n");
   return new Response(body, {
     headers: {
@@ -2809,7 +2821,32 @@ async function apiAdminProductMappings(env: Env, url: URL): Promise<Response> {
     where += " AND pm.connection_id=?";
     params.push(connectionId);
   }
-  const total = await count(env, `SELECT COUNT(*) AS count FROM product_mappings pm ${where}`, params);
+  const upstreamStatus = clean(url.searchParams.get("upstream_status"), 20);
+  if (upstreamStatus && !["active", "inactive", "deleted"].includes(upstreamStatus)) {
+    return apiError("上游状态不合法", 400);
+  }
+  if (upstreamStatus) {
+    where += " AND pm.upstream_status=?";
+    params.push(upstreamStatus);
+  }
+  const productStatus = clean(url.searchParams.get("product_status"), 20);
+  if (productStatus && !["active", "inactive"].includes(productStatus)) {
+    return apiError("商品状态不合法", 400);
+  }
+  if (productStatus) {
+    where += " AND pm.is_active=?";
+    params.push(productStatus === "active" ? 1 : 0);
+  }
+  const search = clean(url.searchParams.get("search"), 160);
+  if (search) {
+    where += " AND (p.title_json LIKE ? OR pm.upstream_product_name LIKE ?)";
+    params.push(`%${search}%`, `%${search}%`);
+  }
+  const total = await count(
+    env,
+    `SELECT COUNT(*) AS count FROM product_mappings pm LEFT JOIN products p ON p.id=pm.local_product_id ${where}`,
+    params,
+  );
   const rows = await env.DB.prepare(
     `SELECT pm.*, sc.name AS connection_name, p.title_json AS local_product_title
      FROM product_mappings pm
@@ -3400,6 +3437,21 @@ async function importUpstreamProduct(
     ).run();
     localSkuIds.push(Number(skuInsert.meta.last_row_id));
   }
+  const importedWholesalePrices = convertUpstreamWholesalePrices(
+    upstream.wholesale_prices,
+    connection,
+    skus,
+    skus.map((sku, index) => ({
+      upstream_sku_id: Number(sku.id || 0),
+      local_sku_id: Number(localSkuIds[index] || 0),
+      local_sku_code: clean(sku.sku_code, 120),
+    })),
+  );
+  if (importedWholesalePrices.length) {
+    await env.DB.prepare("UPDATE products SET wholesale_prices_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?")
+      .bind(stringify(importedWholesalePrices), productId)
+      .run();
+  }
   const mappingInsert = await env.DB.prepare(
     `INSERT INTO product_mappings (
        connection_id, local_product_id, upstream_product_id, upstream_sku_id,
@@ -3468,7 +3520,85 @@ async function updateMappingFromUpstream(env: Env, row: ProductMappingRow, upstr
       .run();
   }
   await syncMappingSkusFromUpstream(env, row, skus, upstream);
+  await syncMappingWholesalePricesFromUpstream(env, row, upstream, skus);
   await markProductMappingSync(env, row.id, "success", "");
+}
+
+function convertUpstreamWholesalePrices(
+  raw: unknown,
+  connection: SiteConnectionRow,
+  upstreamSkus: AnyRecord[],
+  mappings: Array<{ upstream_sku_id: number; local_sku_id: number; local_sku_code: string }>,
+): NormalizedWholesalePriceTier[] {
+  if (!Array.isArray(raw) || !raw.length) return [];
+  const mappingByUpstreamId = new Map(mappings.map((mapping) => [Number(mapping.upstream_sku_id || 0), mapping]));
+  const upstreamByCode = new Map(
+    upstreamSkus.map((sku) => [clean(sku.sku_code, 120).toLowerCase(), sku] as const).filter(([code]) => Boolean(code)),
+  );
+  const localByCode = new Map(mappings.map((mapping) => [clean(mapping.local_sku_code, 120).toLowerCase(), mapping]));
+  const converted: AnyRecord[] = [];
+  for (const rawTier of raw) {
+    const tier = jsonObject(rawTier);
+    const minQuantity = toInt(tier.min_quantity, 0);
+    const upstreamUnitPrice = Number(tier.unit_price || 0);
+    if (minQuantity <= 0 || moneyToCents(upstreamUnitPrice) <= 0) continue;
+    const upstreamSkuId = toInt(tier.sku_id, 0);
+    const upstreamSkuCode = clean(tier.sku_code, 120);
+    let mapping = upstreamSkuId > 0 ? mappingByUpstreamId.get(upstreamSkuId) : undefined;
+    if (!mapping && upstreamSkuCode) {
+      const upstreamSku = upstreamByCode.get(upstreamSkuCode.toLowerCase());
+      if (upstreamSku) mapping = mappingByUpstreamId.get(Number(upstreamSku.id || 0));
+      if (!mapping) mapping = localByCode.get(upstreamSkuCode.toLowerCase());
+    }
+    if ((upstreamSkuId > 0 || upstreamSkuCode) && !mapping) continue;
+    converted.push({
+      sku_id: Number(mapping?.local_sku_id || 0),
+      sku_code: clean(mapping?.local_sku_code, 120),
+      min_quantity: minQuantity,
+      unit_price: calculateMappedLocalPrice(
+        upstreamUnitPrice,
+        connection.exchange_rate,
+        connection.price_markup_percent,
+        connection.price_rounding_mode,
+      ),
+    });
+  }
+  if (!converted.length) return [];
+  try {
+    return normalizeWholesalePrices(
+      converted,
+      mappings.map((mapping) => ({ id: mapping.local_sku_id, sku_code: mapping.local_sku_code })),
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function syncMappingWholesalePricesFromUpstream(
+  env: Env,
+  row: ProductMappingRow,
+  upstream: AnyRecord,
+  upstreamSkus: AnyRecord[],
+): Promise<void> {
+  if (!Array.isArray(upstream.wholesale_prices) || !upstream.wholesale_prices.length) return;
+  const connection = await siteConnectionById(env, row.connection_id);
+  if (!connection) return;
+  const mappingRows = await env.DB.prepare(
+    `SELECT pms.upstream_sku_id, ps.id AS local_sku_id, ps.sku_code AS local_sku_code
+     FROM product_mapping_skus pms
+     JOIN product_skus ps ON ps.id=pms.local_sku_id
+     WHERE pms.mapping_id=?`,
+  ).bind(row.id).all<{ upstream_sku_id: number; local_sku_id: number; local_sku_code: string }>();
+  const converted = convertUpstreamWholesalePrices(
+    upstream.wholesale_prices,
+    connection,
+    upstreamSkus,
+    mappingRows.results || [],
+  );
+  if (!converted.length) return;
+  await env.DB.prepare("UPDATE products SET wholesale_prices_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?")
+    .bind(stringify(converted), row.local_product_id)
+    .run();
 }
 
 async function syncMappingSkusFromUpstream(
@@ -3614,6 +3744,7 @@ function normalizeUpstreamProduct(raw: AnyRecord): AnyRecord {
     is_active: raw.is_active !== false && raw.status !== "inactive" && raw.status !== "deleted",
     category_id: Number(raw.category_id || 0),
     images: Array.isArray(raw.images) ? raw.images : raw.image ? [raw.image] : [],
+    wholesale_prices: Array.isArray(raw.wholesale_prices) ? raw.wholesale_prices : [],
     skus: normalizeUpstreamSkus(raw)
   };
 }
@@ -4361,13 +4492,14 @@ async function apiPublicConfig(request: Request, env: Env): Promise<Response> {
   value.telegram_auth = publicTelegramAuthSettings(normalizeTelegramAuthSettings(
     readPublicSetting("telegram_auth", defaultTelegramAuthSettings())
   ));
-  const resellerAnnouncement = resellerContext
-    ? normalizePublicHomeAnnouncement(jsonParse(resellerContext.siteConfig.announcement_json || "{}", {}), Date.now())
-    : null;
-  const homeAnnouncement = resellerAnnouncement || normalizePublicHomeAnnouncement(
-    readPublicSetting("home_announcement", {}),
-    Date.now()
-  );
+  const homeAnnouncement = resellerContext
+    ? normalizePublicHomeAnnouncement(
+        jsonParse(resellerContext.siteConfig.announcement_json || "{}", {}),
+        Date.now(),
+        true,
+      )
+    : normalizePublicHomeAnnouncement(readPublicSetting("home_announcement", {}), Date.now());
+  delete value.announcement;
   if (homeAnnouncement) value.announcement = homeAnnouncement;
   const channels = (channelsResult.results || []) as PaymentChannelRow[];
   activePaymentChannelCache = {
@@ -6218,7 +6350,8 @@ async function prepareProviderOrderPayment(
   order: OrderRow,
   channel?: PaymentChannelRow
 ): Promise<PreparedProviderPayment> {
-  const siteUrl = await sitePublicUrl(env);
+  const resellerDomain = normalizeDomain(order.reseller_domain);
+  const siteUrl = resellerDomain ? `https://${resellerDomain}` : await sitePublicUrl(env);
   return prepareProviderPaymentTarget(env, payment, {
     bizType: "order",
     businessNo: order.order_no,
@@ -6229,8 +6362,13 @@ async function prepareProviderOrderPayment(
   }, channel);
 }
 
-async function prepareProviderRechargePayment(env: Env, payment: PaymentRow, recharge: WalletRechargeRow): Promise<PreparedProviderPayment> {
-  const siteUrl = await sitePublicUrl(env);
+async function prepareProviderRechargePayment(
+  env: Env,
+  payment: PaymentRow,
+  recharge: WalletRechargeRow,
+  returnBaseUrl = "",
+): Promise<PreparedProviderPayment> {
+  const siteUrl = clean(returnBaseUrl, 1000).replace(/\/+$/, "") || await sitePublicUrl(env);
   const providerPayload = jsonObject(jsonParse(payment.provider_payload_json || "{}", {}));
   return prepareProviderPaymentTarget(env, payment, {
     bizType: "wallet_recharge",
@@ -9495,7 +9633,8 @@ async function apiUserWalletRecharge(request: Request, env: Env, user: UserRow):
     channelId,
     amount: amountMoney,
     remark: clean(body.remark, 500),
-    clientIp: clientIp(request)
+    clientIp: clientIp(request),
+    returnBaseUrl: await storefrontPublicUrl(request, env),
   });
   if (!result.ok) return apiError(result.error, result.status);
   return apiOk(formatWalletRechargePaymentPayload(result.recharge, result.payment, result.account));
@@ -10361,7 +10500,9 @@ async function upsertResellerSiteConfig(env: Env, resellerId: number, body: AnyR
     favicon,
     JSON.stringify({
       enabled: announcement.enabled === true,
-      type: clean(announcement.type, 40) || "notice",
+      type: ["info", "success", "warning"].includes(clean(announcement.type, 40))
+        ? clean(announcement.type, 40)
+        : "info",
       title: normalizeLocalizedText(announcement.title, ""),
       content: normalizeLocalizedHtml(announcement.content, "")
     }),
@@ -15672,6 +15813,12 @@ async function sitePublicUrl(env: Env): Promise<string> {
   return configured || PROJECT_SITE_URL;
 }
 
+async function storefrontPublicUrl(request: Request, env: Env): Promise<string> {
+  const context = await resolveResellerContextFromRequest(request, env);
+  const domain = normalizeDomain(context?.domain?.domain);
+  return domain ? `https://${domain}` : sitePublicUrl(env);
+}
+
 async function sitemapResponse(request: Request, env: Env): Promise<Response> {
   const siteConfig = await setting(env, "site_config", {});
   const configuredBase = clean(jsonObject(siteConfig.brand).site_url, 500).replace(/\/+$/, "");
@@ -17311,9 +17458,12 @@ async function apiAdminUpdateProductWholesalePrices(request: Request, env: Env, 
   const existing = await env.DB.prepare("SELECT id FROM products WHERE id=?").bind(id).first<{ id: number }>();
   if (!existing) return apiError("商品不存在", 404);
   const body = await readJson(request);
-  let wholesalePrices: Array<{ min_quantity: number; unit_price: string }>;
+  let wholesalePrices: NormalizedWholesalePriceTier[];
   try {
-    wholesalePrices = normalizeWholesalePrices(body.wholesale_prices || []);
+    const skuRows = await env.DB.prepare("SELECT id, sku_code FROM product_skus WHERE product_id=? ORDER BY id ASC")
+      .bind(id)
+      .all<{ id: number; sku_code: string }>();
+    wholesalePrices = normalizeWholesalePrices(body.wholesale_prices || [], skuRows.results || []);
   } catch (error) {
     if (error instanceof Error && error.message === "wholesale_price_invalid") return apiError("批发价配置不合法", 400);
     throw error;
@@ -18565,6 +18715,8 @@ async function calculateOrder(env: Env, body: AnyRecord, resellerContext?: Resel
       const wholesale = resolveWholesaleUnitPrice(
         parseWholesalePrices(product.wholesale_prices_json),
         baseUnitPrice,
+        Number(sku.id || 0),
+        clean(sku.sku_code, 120),
         productQuantityTotals.get(product.id) || quantity,
         quantity
       );
@@ -18940,61 +19092,6 @@ function strictNonNegativeInteger(value: unknown): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
-function parseWholesalePrices(raw: unknown): Array<{ min_quantity: number; unit_price: number }> {
-  const rows = Array.isArray(raw) ? raw : jsonParse(String(raw || "[]"), []);
-  if (!Array.isArray(rows)) return [];
-  return rows
-    .map((item) => ({
-      min_quantity: Math.max(0, toInt(item?.min_quantity, 0)),
-      unit_price: centsToMoney(moneyToCents(numberValue(item?.unit_price, 0)))
-    }))
-    .filter((item) => item.min_quantity > 0 && moneyToCents(item.unit_price) > 0)
-    .sort((a, b) => a.min_quantity - b.min_quantity);
-}
-
-function normalizeWholesalePrices(raw: unknown): Array<{ min_quantity: number; unit_price: string }> {
-  const tiers = parseWholesalePrices(raw);
-  const seen = new Set<number>();
-  let previousPriceCents = Number.POSITIVE_INFINITY;
-  const normalized: Array<{ min_quantity: number; unit_price: string }> = [];
-  for (const tier of tiers) {
-    const priceCents = moneyToCents(tier.unit_price);
-    if (seen.has(tier.min_quantity) || priceCents >= previousPriceCents) {
-      throw new Error("wholesale_price_invalid");
-    }
-    seen.add(tier.min_quantity);
-    previousPriceCents = priceCents;
-    normalized.push({ min_quantity: tier.min_quantity, unit_price: money(tier.unit_price) });
-  }
-  return normalized;
-}
-
-function resolveWholesaleUnitPrice(
-  tiers: Array<{ min_quantity: number; unit_price: number }>,
-  baseUnitPrice: number,
-  matchQuantity: number,
-  quantity: number
-): { unitPrice: number; discountAmount: number; matched: boolean } {
-  const baseCents = moneyToCents(baseUnitPrice);
-  if (baseCents <= 0 || matchQuantity <= 0 || quantity <= 0 || !tiers.length) {
-    return { unitPrice: centsToMoney(baseCents), discountAmount: 0, matched: false };
-  }
-  let bestCents = 0;
-  for (const tier of tiers) {
-    const tierCents = moneyToCents(tier.unit_price);
-    if (tier.min_quantity <= 0 || tierCents <= 0 || matchQuantity < tier.min_quantity) continue;
-    if (bestCents === 0 || tierCents < bestCents) bestCents = tierCents;
-  }
-  if (bestCents <= 0 || bestCents >= baseCents) {
-    return { unitPrice: centsToMoney(baseCents), discountAmount: 0, matched: false };
-  }
-  return {
-    unitPrice: centsToMoney(bestCents),
-    discountAmount: centsToMoney((baseCents - bestCents) * quantity),
-    matched: true
-  };
-}
-
 async function resolvePromotionUnitPrice(
   env: Env,
   productId: number,
@@ -19166,7 +19263,7 @@ async function saveProduct(env: Env, body: AnyRecord, id?: number): Promise<numb
   const hasWholesalePricesInput = Object.prototype.hasOwnProperty.call(body, "wholesale_prices");
   let wholesalePricesJson = "[]";
   if (hasWholesalePricesInput) {
-    wholesalePricesJson = stringify(normalizeWholesalePrices(body.wholesale_prices || []));
+    wholesalePricesJson = stringify(normalizeWholesalePrices(body.wholesale_prices || [], skus));
   } else if (id) {
     const current = await env.DB.prepare("SELECT wholesale_prices_json FROM products WHERE id=?").bind(id).first<{ wholesale_prices_json?: string }>();
     wholesalePricesJson = current?.wholesale_prices_json || "[]";
@@ -19553,6 +19650,8 @@ async function hydrateProduct(
     wholesale_prices: options.publicOnly && options.resellerContext
       ? []
       : parseWholesalePrices(product.wholesale_prices_json).map((tier) => ({
+        sku_id: tier.sku_id,
+        sku_code: tier.sku_code,
         min_quantity: tier.min_quantity,
         unit_price: money(tier.unit_price)
       })),
@@ -23139,7 +23238,7 @@ function calculatePaymentChannelFee(channel: PaymentChannelRow, amount: number):
 
 async function createWalletRechargePayment(
   env: Env,
-  input: { user: UserRow; channelId: number; amount: number; remark: string; clientIp: string }
+  input: { user: UserRow; channelId: number; amount: number; remark: string; clientIp: string; returnBaseUrl?: string }
 ): Promise<{ ok: true; recharge: WalletRechargeRow; payment: PaymentRow; account: WalletRow } | { ok: false; error: string; status: number }> {
   const channel = await env.DB.prepare("SELECT * FROM payment_channels WHERE id=?")
     .bind(input.channelId)
@@ -23212,7 +23311,7 @@ async function createWalletRechargePayment(
   if (!payment || !recharge) return { ok: false, error: "创建充值订单失败", status: 500 };
 
   if (clean(channel.provider_type, 40).toLowerCase() !== "manual") {
-    const prepared = await prepareProviderRechargePayment(env, payment, recharge);
+    const prepared = await prepareProviderRechargePayment(env, payment, recharge, input.returnBaseUrl);
     if (!prepared.ok) {
       await env.DB.prepare("UPDATE payments SET status='failed', updated_at=CURRENT_TIMESTAMP WHERE id=?")
         .bind(payment.id)
@@ -24540,7 +24639,7 @@ function normalizePublicSiteName(config: AnyRecord): void {
   }
 }
 
-function normalizePublicHomeAnnouncement(value: unknown, nowMs: number): AnyRecord | null {
+function normalizePublicHomeAnnouncement(value: unknown, nowMs: number, allowSuccess = false): AnyRecord | null {
   const announcement = cloneJsonRecord(value);
   if (announcement.enabled !== true) return null;
 
@@ -24550,19 +24649,16 @@ function normalizePublicHomeAnnouncement(value: unknown, nowMs: number): AnyReco
 
   const title = normalizeLocalizedText(announcement.title, "");
   const content = normalizeLocalizedHtml(announcement.content, "");
-  const hasBody = Object.values(title).some((item) => clean(item, 500))
-    || Object.values(content).some((item) => clean(item, 5000));
-  if (!hasBody) return null;
+  if (!Object.values(content).some((item) => clean(item, 5000))) return null;
 
   const type = clean(announcement.type, 20);
+  const allowedTypes = allowSuccess ? ["info", "success", "warning"] : ["normal", "info", "warning"];
+  const fallbackType = allowSuccess ? "info" : "normal";
   return {
-    enabled: true,
-    type: ["normal", "info", "warning"].includes(type) ? type : "normal",
+    type: allowedTypes.includes(type) ? type : fallbackType,
     title,
     content,
-    start_at: startAt,
-    end_at: endAt,
-    version: clean(announcement.version, 100) || `home-${hashString(JSON.stringify({ type, title, content, startAt, endAt }))}`
+    version: clean(announcement.version, 100) || `home-${hashString(JSON.stringify({ type, title, content }))}`
   };
 }
 
